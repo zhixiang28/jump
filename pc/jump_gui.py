@@ -499,6 +499,11 @@ class App:
 
     def start_stream(self):
         """开影像串流（背景执行绪里呼叫）。失败就用原本的截图方式。"""
+        if not self.stream_watch:
+            # 背景重连一开始就启动（12/8：开程式时手机还没接好、第一次失败，以前就再也不重试，
+            # 整晚都用慢的截图、触控纪录和温度也没读，两次按压隔 5.4 秒、跳太近变多）
+            self.stream_watch = True
+            threading.Thread(target=self.stream_watchdog, daemon=True).start()
         if not self.cfg.get('use_stream', True):
             self.source_info = '截图（影像串流已关闭）'
             return
@@ -518,9 +523,6 @@ class App:
             self.stream_starts += 1
             self.store.event('stream', ok=ok, msg=msg[:300], sec=round(time.time() - t0, 1), n=self.stream_starts)
             self.stream_tried = time.time()
-            if ok and not self.stream_watch:
-                self.stream_watch = True
-                threading.Thread(target=self.stream_watchdog, daemon=True).start()
 
     def start_touch(self):
         """开始读手机的触控事件（背景执行绪里呼叫）。读不到也没关系。"""
@@ -541,9 +543,12 @@ class App:
                 self.phone_t, self.phone_thermal = jb.phone_temp(self.adb)
             if self.touch is not None and not self.touch.alive and time.time() - getattr(self, 'touch_tried', 0) > 20:
                 self.start_touch()                       # 读触控的 adb 断了（手机拔掉又插上…）：重开
+            if not self.cfg.get('use_stream', True):
+                continue                                 # 串流关掉了：只顾触控纪录和温度
             st = jb.STREAM
             if st is not None and st.alive:
                 fails = 0
+                self.stream_alive_t = time.time()
                 continue
             if self.closing:
                 break
@@ -558,8 +563,11 @@ class App:
             if jb.STREAM is not None and jb.STREAM.alive:
                 fails = 0
                 self.q.put(lambda: self.status(f'影像串流重新连上了（{self.source_info}）', 'ok'))
+                self.q.put(self.update_learn)
             else:
                 fails += 1
+                if fails in (1, 5) or fails % 20 == 0:
+                    self.q.put(lambda: self.status('⚠ 没有影像串流：现在用截图（比较慢、比较不准）。检查手机 USB 线，程式会自动重连', 'warn'))
 
     def grab_stable(self, tries=8):
         """等画面停下来（镜头还在移动时，跳跃方向会是歪的）：连拍两张差不多才算。"""
@@ -570,7 +578,7 @@ class App:
             if im is not None:
                 self.log_grab(t0, 'stream')
                 return im
-        if self.stream_watch:                        # 串流刚断：背景正在重开，等它一下（通常几秒）比截图快
+        if time.time() - getattr(self, 'stream_alive_t', 0) < 30:   # 串流刚断：背景正在重开，等它一下（通常几秒）比截图快
             t1 = time.time()
             while time.time() - t1 < 6 and not (jb.STREAM is not None and jb.STREAM.alive):
                 time.sleep(0.1)
@@ -1201,6 +1209,8 @@ class App:
         recs = self.store.recs
         mine = sum(1 for r in recs if not r.get('auto'))
         lines = [f'已记录 {len(recs)} 跳（你画的 {mine}）· 小人模板 {len(self.tpls) // 2} 个 · 目标记忆 {len(self.mem)} 种']
+        if self.cfg.get('use_stream', True) and self.adb and not (jb.STREAM is not None and jb.STREAM.alive):
+            lines.insert(0, '⚠ 没有影像串流：用截图（慢、跳太近会变多）。检查手机 USB 线，程式会自动重连')
         tgt = int(self.cfg.get('target_score') or 0)
         if self.score is not None or tgt:
             lines.append(f'目前分数：{self.score if self.score is not None else "?"}'
