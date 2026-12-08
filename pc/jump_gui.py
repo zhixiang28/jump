@@ -94,7 +94,7 @@ class App:
         self.awake_old = None      # 手机原本的「接着电源不休眠」设定（结束时还原）
         self.cfg.setdefault('auto_calib', True)
         self.cfg.setdefault('use_stream', True)    # 用 scrcpy 影像串流取得画面（不会像截图那样卡住）
-        self.cfg.setdefault('miss_pct', 10)        # AI 自动玩时，故意不跳正中的机率（%）
+        self.cfg.setdefault('miss_pct', 0)         # AI 自动玩时，故意不跳正中的机率（%）（预设 0：每跳都瞄正中心拿 +5）
         self.cfg.setdefault('miss_amount', 0.6)    # 故意偏离最多到「中心→边缘」距离的几成
         self.cfg.setdefault('target_score', 0)     # 目标分数：AI 自动玩到这个分数就故意失误结束（0 = 不限）
         self.reset_msg = '\n'.join(x for x in (getattr(root, 'update_note', ''), getattr(root, 'restore_note', '')) if x)
@@ -253,7 +253,7 @@ class App:
         c = card(colB, '📋 最近跳跃')
         cols = ('n', 'who', 'dist', 'ms', 'land')
         self.hist = ttk.Treeview(c, columns=cols, show='headings', height=8)
-        for col, title, w in zip(cols, ('#', '谁', '距离', 'ms', '落点'), (44, 50, 80, 70, 110)):
+        for col, title, w in zip(cols, ('#', '谁', '距离', 'ms', '分数 · 落点'), (44, 50, 70, 60, 150)):
             self.hist.heading(col, text=title)
             self.hist.column(col, width=w, anchor='center', stretch=True)
         self.hist.tag_configure('good', foreground='#5fe08f')
@@ -402,6 +402,14 @@ class App:
                 if r.get('aim'):
                     land = f'故意{r["aim"]:+.0f} · ' + land
                 tag = 'good' if abs(pct) < 3 else 'bad'
+            gain = r.get('score_gain')
+            if gain is not None:                         # 游戏自己给的分数最准：+5 = 跳到中心（Perfect）
+                land = (f'+{gain} 🎯' if gain >= 5 else f'+{gain}') + ('' if land == '—' else f' · {land}')
+                tag = 'good' if gain >= 5 else 'bad'
+            if r.get('no_jump'):
+                land, tag = '手机没反应', 'bad'
+            elif r.get('fell'):
+                land, tag = '💥 跌倒', 'bad'
             t.insert('', 'end', values=(n - i, 'AI' if r.get('auto') else '你', f'{r["units"]:.0f}', r['ms'], land),
                      tags=(tag,))
 
