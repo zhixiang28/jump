@@ -223,9 +223,10 @@ class App:
         if self.cfg.get('hw_version') != 6:
             self.cfg.update(hw_version=6, auto_angle=False)
             self.cfg.pop('servo_push_base', None)
-        if not self.cfg.get('x_shift_reset_1208'):
-            # 12/8：旧硬件 / 旧画面学到的左右修正（14.2）在 v6 + 夜晚画面会让往左跳偏近、往右跳偏远（重算：+5 94.2% → 96.0%）
-            self.cfg.update(x_shift=0.0, x_shift_reset_1208=True)
+        if not self.cfg.get('x_shift_reset_1208b'):
+            # 12/8：旧硬件 / 旧画面学到的左右修正（14.2）在 v6 + 夜晚画面会让往左跳偏近、往右跳偏远（重算：+5 94.2% → 96.0%）；
+            # 第二局又被「游戏少算蓄力」的短跳推回 17.2 → 再归零（现在这种短跳不会再拿来修左右）
+            self.cfg.update(x_shift=0.0, x_shift_reset_1208=True, x_shift_reset_1208b=True)
         self.cfg.setdefault('auto_angle', False)
         self.v_auto_angle = check(c, '自动微调压下角度（v6 硬件不需要，预设关；打开的话最多 +2°）', 'auto_angle')
         self.cfg.setdefault('auto_update', True)
@@ -535,6 +536,9 @@ class App:
         fails = 0
         while not self.closing:
             time.sleep(0.5)
+            if self.adb and time.time() - getattr(self, 'temp_t', 0) > 60:   # 每分钟读一次手机温度
+                self.temp_t = time.time()
+                self.phone_t, self.phone_thermal = jb.phone_temp(self.adb)
             if self.touch is not None and not self.touch.alive and time.time() - getattr(self, 'touch_tried', 0) > 20:
                 self.start_touch()                       # 读触控的 adb 断了（手机拔掉又插上…）：重开
             st = jb.STREAM
@@ -944,8 +948,11 @@ class App:
 
     def press_extra(self):
         """每一跳额外记下来的东西（导出后用来重新校准）。"""
+        st = jb.STREAM
+        self.press_frames0 = (st.frames, time.time()) if st is not None and st.alive else None
         return {'k_used': self.cfg['k'], 'b_used': self.cfg['b'], 'x_shift_used': self.cfg.get('x_shift', 0),
-                'push': self.cfg.get('servo_push'),
+                'push': self.cfg.get('servo_push'), 'temp': getattr(self, 'phone_t', None),
+                'thermal': getattr(self, 'phone_thermal', None),
                 't_press': round(time.time(), 3),
                 'proj': bool(self.cfg.get('gui_proj')), 'angle': self.cfg.get('jump_angle_deg'), 'score': self.score}
 
@@ -990,6 +997,10 @@ class App:
             self.ble_lost(esp or self.esp, f'按压失败（{err}）', {'during_press': True})
             return
         self.last_done = time.time()
+        st, f0 = jb.STREAM, getattr(self, 'press_frames0', None)
+        if f0 and st is not None and self.cur_rec is not None and self.cur_rec.get('ms') == ms:
+            # 按压期间串流收到几帧（游戏卡顿时画面帧数会掉）：看「这一跳按的时候手机有没有卡」
+            self.cur_rec['press_fps'] = round((st.frames - f0[0]) / max(0.2, time.time() - f0[1]), 1)
         if self.cur_rec is not None and self.cur_rec.get('ms') == ms:
             if acked:
                 self.cur_rec['t_done'] = round(time.time(), 3)  # ESP 回报按完的时间
@@ -1106,6 +1117,9 @@ class App:
         else:
             msg = ('跳过头' if e > 0 else '不够远') + f' {abs(e):.0f}（{pct:+.1f}%）'
         msg += self.calibrate(rec, jump)
+        res = learn.press_residual(rec, self.cfg)
+        if res is not None:
+            rec['press_res'] = round(res, 1)             # 游戏有没有少算蓄力（很负 = 少算）
         xs, x_old = learn.x_shift_update(self.cfg, rec), self.cfg.get('x_shift', 0)
         if xs is not None and xs != x_old:
             self.store.event('x_shift', old=x_old, new=xs, id=rec['id'])
