@@ -42,6 +42,9 @@ BG, PANEL, TEXT, SUB = '#0e0f12', '#1a1c21', '#f3f4f6', '#c0c5cd'
 CARD = '#1d2026'
 
 
+ANGLE_MAX = 2      # 自动加深压下角度最多几度（v6 硬件有弹片和限位，不需要多压）
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -216,8 +219,12 @@ class App:
         self.v_live = tk.BooleanVar(value=False)
         self.v_calib = tk.BooleanVar(value=True)
         self.v_stream = check(c, '用影像串流取得画面（下次开启生效）', 'use_stream')
-        self.cfg.setdefault('auto_angle', True)
-        self.v_auto_angle = check(c, '自动微调压下角度（手机常没认到触控时加深 1°，最多 +4°）', 'auto_angle')
+        # v6 硬件（12/8）：笔的压力由弹片 + 笔夹高度决定，压下角度只要让手臂到水平；多压只会顶到限位、让 servo 更吃电
+        if self.cfg.get('hw_version') != 6:
+            self.cfg.update(hw_version=6, auto_angle=False)
+            self.cfg.pop('servo_push_base', None)
+        self.cfg.setdefault('auto_angle', False)
+        self.v_auto_angle = check(c, '自动微调压下角度（v6 硬件不需要，预设关；打开的话最多 +2°）', 'auto_angle')
         self.cfg.setdefault('auto_update', True)
         self.v_update = check(c, '开启时自动更新（从 GitHub 下载新版本）', 'auto_update')
         self.cfg.setdefault('export_all_shots', False)
@@ -744,10 +751,11 @@ class App:
         if err:
             self.bt.config(text='连接蓝牙', bg='#3b7cff', state='normal')
             self.bg_async(esp.close(), lambda *_: None)          # 连到一半失败：确定放掉，ESP32 才能再被连
-            if self.ble_retry and self.ble_retry < 3 and not self.closing:
+            if self.ble_retry and self.ble_retry < 8 and not self.closing:
+                wait = min(10, 2 + self.ble_retry)       # 3、4、5…最多 10 秒（ESP32 重开机要几秒）
                 self.ble_retry += 1
-                self.status(f'重新连接失败：{err}，3 秒后再试（第 {self.ble_retry} 次）', 'warn')
-                self.root.after(3000, self.connect)
+                self.status(f'重新连接失败：{err}，{wait} 秒后再试（第 {self.ble_retry} 次）', 'warn')
+                self.root.after(wait * 1000, self.connect)
                 return
             if self.ble_retry:
                 self.store.event('ble_reconnect', ok=False, err=str(err)[:200])
@@ -756,10 +764,12 @@ class App:
         self.esp = esp
         self.bt.config(text='🔗 已连接', bg='#1fa955', state='normal')
         esp.on_angles = lambda r, p: self.q.put(lambda: self.got_angles(r, p))   # 蓝牙执行绪 → 介面
-        esp.on_lost = lambda: self.q.put(lambda: self.ble_lost(esp, '蓝牙断开'))
+        esp.on_lost = lambda info=None: self.q.put(lambda: self.ble_lost(esp, '蓝牙断开', info))
+        esp.on_msg = lambda m: self.q.put(lambda: self.store.event('esp_msg', msg=m[:200]))   # 韧体之后加的讯息（开机原因…）
         self.bg_async(esp.send('G'), lambda _, err: None)                      # 读板子上的角度
         if self.ble_retry:
-            self.store.event('ble_reconnect', ok=True, tries=self.ble_retry)
+            down = round(time.time() - getattr(self, 'ble_lost_t', time.time()), 1)
+            self.store.event('ble_reconnect', ok=True, tries=self.ble_retry, down_s=down)
         resume, self.ble_retry, self.ble_resume = self.ble_resume, 0, False
         if resume and not self.v_play.get():
             self.status('蓝牙重新连上了 ✓ 继续 AI 自动玩', 'ok')
@@ -769,14 +779,17 @@ class App:
         else:
             self.status('已连接 ESP32 ✓', 'ok')
 
-    def ble_lost(self, esp, why):
-        """蓝牙断了（ESP32 没电、太远、被干扰…）：自动重连；AI 正在玩的话，连上后继续。"""
+    def ble_lost(self, esp, why, info=None):
+        """蓝牙断了（ESP32 没电、太远、被干扰…）：自动重连；AI 正在玩的话，连上后继续。
+        info：断线时是不是正在按压、离按下几 ms —— 总是在按压的那一刻断、又很快连回来，
+        多半是 servo 电流太大让 ESP32 电压不够重开机（不是程式的问题）。"""
         if esp is not self.esp:
             return                                       # 已经处理过（或是旧的连线）
         self.esp = None
+        self.ble_lost_t = time.time()
         self.bg_async(esp.close(), lambda *_: None)      # 放掉旧连线，不然 ESP32 可能一直以为还连着
         playing = self.v_play.get()
-        self.store.event('ble_lost', why=str(why)[:200], playing=playing)
+        self.store.event('ble_lost', why=str(why)[:200], playing=playing, **(info or {}))
         if playing:
             self.v_play.set(False)
         self.bt.config(text='连接蓝牙', bg='#3b7cff', state='normal')
@@ -854,8 +867,8 @@ class App:
         new = push + (1 if push >= rest else -1)        # 往「压下」的方向多 1°
         why = (f'最近 15 跳手机没认到 {none} 次、认到的少 40 ms 以上 {short} 次' if bad
                else f'按压时间抖动 {jitter:.0f} ms（压深一点会比较稳）')
-        if abs(new - base) > 4:
-            self.status(f'⚠ {why}，压下角度已经自动加深 4°，还是不稳：请检查触控笔头和 servo 电源', 'warn')
+        if abs(new - base) > ANGLE_MAX:
+            self.status(f'⚠ {why}，压下角度已经自动加深 {ANGLE_MAX}°，还是不稳：请检查触控笔金属有没有接 ESP32 GND、笔夹高度和 servo 电源', 'warn')
             self.since_angle = 0
             return
         self.cfg['servo_push'] = new
@@ -875,14 +888,22 @@ class App:
         if not self.esp:
             self.status('还没连接蓝牙', 'warn'); return
         r, p = self.ang['servo_rest'].get(), self.ang['servo_push'].get()
+        old = (self.cfg.get('saved_rest'), self.cfg.get('saved_push'))
         self.cfg['servo_push_base'] = p                 # 你自己设的角度：自动调整以这个为基准
+        self.cfg.update(saved_rest=r, saved_push=p)
+        # 角度一次改 5° 以上：多半是换了硬件 / 重新装过（例如 v6 手臂倒过来装）→ 自动当作「我调整了装置」，用新的资料重新校准
+        big = None in old or abs(r - old[0]) >= 5 or abs(p - old[1]) >= 5     # 第一次保存（例如刚换 v6 硬件）也算
 
         def done(_, err):
             if err:
                 self.status(f'保存角度失败：{err}', 'err'); return
             self.ang_lbl.config(text=f'已保存到板子：静止 {r}°，压下 {p}°')
             self.store.event('servo_angles', rest=r, push=p)
-            self.status(f'角度已保存到板子 ✓（静止 {r}°，压下 {p}°）。换了角度记得按「🔧 我调整了装置」', 'ok')
+            if big:
+                self.device_changed()
+                self.status(f'角度已保存到板子 ✓（静止 {r}°，压下 {p}°）。角度改了很多，已自动重新校准', 'ok')
+            else:
+                self.status(f'角度已保存到板子 ✓（静止 {r}°，压下 {p}°）。换了角度记得按「🔧 我调整了装置」', 'ok')
             if then:
                 then()
         self.bg_async(self.esp.send(f'A{r},{p}'), done)
@@ -955,7 +976,7 @@ class App:
         if err:
             self.busy = False; self.press_btn.config(state='normal')
             self.pending = None                               # 没按成：不要拿下一张画面量这一跳的落点
-            self.ble_lost(esp or self.esp, f'按压失败（{err}）')
+            self.ble_lost(esp or self.esp, f'按压失败（{err}）', {'during_press': True})
             return
         self.last_done = time.time()
         if self.cur_rec is not None and self.cur_rec.get('ms') == ms:
@@ -1013,6 +1034,15 @@ class App:
                 and (score_after is None or score_after == rec.get('score')):
             self.press_ignored(rec, moved); return
         self.ignored = 0
+        if rec.get('auto'):                             # 每 30 跳 AI：画面换了（模板认不太出来）就学新画面的小人样子
+            self.ai_since_tpl = getattr(self, 'ai_since_tpl', 0) + 1
+            if self.ai_since_tpl >= 30:
+                self.ai_since_tpl = 0
+                n_theme = sum(1 for T in self.tpls if T.get('theme'))
+                self.tpls = learn.build_templates(self.store)
+                n_new = sum(1 for T in self.tpls if T.get('theme'))
+                if n_new != n_theme:
+                    self.store.event('theme_templates', poses=n_new // 2)
         if learn.is_result_screen(img):                  # 跳完直接是结果视窗（暗掉的画面 + 折扣券）= 游戏结束
             self.game_over(rec, img, score_after); return
         # 游戏自己的判定：分数一次加 5 分以上 = Perfect（落在中心附近）。比任何影像量测都可靠。
@@ -1102,7 +1132,7 @@ class App:
         bad, n = learn.touch_stats(self.store)
         self.store.event('press_ignored', id=rec['id'], ms=rec['ms'], diff=round(moved, 2), streak=self.ignored, recent=bad,
                          touch=rec.get('touch'))           # 手机有没有认到触控：没认到 = 触控笔问题；认到了 = 游戏没接受
-        hint = '检查触控笔有没有碰到屏幕，可以把「压下」角度加 1～2 度'
+        hint = '检查：触控笔金属有没有接 ESP32 的 GND、笔夹高度（压下时笔要压进屏幕 1～2 mm）、servo 电源'
         if self.ignored >= 3 and self.v_play.get():
             self.v_play.set(False)
             self.status(f'⏸ 连续 {self.ignored} 次按压手机都没反应（小人没跳），AI 停下来了。{hint}', 'err')

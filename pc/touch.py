@@ -26,6 +26,7 @@ class TouchMonitor:
         self.error = ''
         self.lines = 0
         self.events = 0            # 真的读到的触控事件（只有表头、没事件 = 手机不给读）
+        self._pos = [None, None]   # 这次触控的位置（触控面板的座标）
         self._down = None
 
     def start(self):
@@ -61,6 +62,13 @@ class TouchMonitor:
                 t, _dev, typ, code, val = m.groups()
                 t = float(t)
                 down = up = False
+                if typ == 'EV_ABS' and code in ('ABS_MT_POSITION_X', 'ABS_MT_POSITION_Y'):
+                    try:
+                        v = int(val, 16)
+                    except ValueError:
+                        v = None
+                    if v is not None and self._pos[code.endswith('Y')] is None:
+                        self._pos[code.endswith('Y')] = v          # 记第一个位置：笔碰到屏幕的地方
                 if typ == 'EV_KEY' and code == 'BTN_TOUCH':
                     down, up = val == 'DOWN', val == 'UP'
                 elif typ == 'EV_ABS' and code == 'ABS_MT_TRACKING_ID':
@@ -68,9 +76,11 @@ class TouchMonitor:
                     down = not up
                 if down and self._down is None:
                     self._down = (t, time.time())
+                    self._pos = [None, None]
                 elif up and self._down is not None:
                     with self.lock:
-                        self.touches.append({'down_k': self._down[0], 'up_k': t, 'down_pc': self._down[1], 'up_pc': time.time()})
+                        self.touches.append({'down_k': self._down[0], 'up_k': t, 'down_pc': self._down[1], 'up_pc': time.time(),
+                                             'pos': tuple(self._pos)})
                         del self.touches[:-200]
                     self._down = None
         except Exception as e:  # noqa: BLE001
@@ -89,4 +99,4 @@ class TouchMonitor:
         x = hits[0]
         return {'touch_ms': round((x['up_k'] - x['down_k']) * 1000, 1),
                 'touch_delay_ms': round((x['down_pc'] - t_press) * 1000),
-                'n_touches': len(hits)}
+                'n_touches': len(hits), 'pos': list(x.get('pos') or [])}

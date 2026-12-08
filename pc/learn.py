@@ -284,7 +284,40 @@ def build_templates(store, max_n=12, scan=60):
         scan -= 1
         if scan <= 0:
             break
-    return tpls
+    return tpls + theme_templates(store, tpls)
+
+
+def theme_templates(store, have, max_n=6):
+    """游戏换了画面（例如 12/8 换成夜晚：打光不同，小人的颜色也变了）、现有模板比对分数偏低时，
+    从「拿到 Perfect 的 AI 跳」切新画面的小人模板。拿到 Perfect = 那一跳找到的脚一定是对的，不会越学越歪。
+    （夜晚影片测试：只用旧模板分数中位数 0.71，加了夜晚模板 0.88）"""
+    ai = [r for r in store.recs if r.get('auto') and r.get('pred')][-20:]
+    if len(ai) < 10 or float(np.median([r['pred'].get('score') or 0 for r in ai])) >= 0.8:
+        return []                                  # 现有模板认得很好，不用
+    out = []
+    tw, th = round(TPL_W * NW), round((TPL_TOP - TPL_BOTTOM) * NW)
+    for rec in reversed(store.recs[-150:]):
+        p = rec.get('pred') or {}
+        if not rec.get('auto') or (rec.get('score_gain') or 0) < 5 or (p.get('score') or 0) < 0.6 or rec.get('aim'):
+            continue
+        try:
+            img = as_arr(store.shot(rec), NW)
+        except Exception:  # noqa: BLE001
+            continue
+        fx, fy = p['foot'][0] * NW, p['foot'][1] * NW
+        x0, y1 = round(fx - tw / 2), round(fy - TPL_BOTTOM * NW)
+        y0 = y1 - th
+        if x0 < 0 or y0 < 0 or x0 + tw > img.shape[1] or y1 > img.shape[0]:
+            continue
+        crop = img[y0:y1, x0:x0 + tw]
+        if any(ncc_at(crop, T['t'], 0, 0, T.get('m')) > 0.93 for T in have + out):
+            continue
+        m = char_mask(crop)
+        out.append({'t': crop, 'm': m, 'fx': fx - x0, 'fy': fy - y0, 'theme': True})
+        out.append({'t': crop[:, ::-1].copy(), 'm': m[:, ::-1].copy(), 'fx': tw - (fx - x0), 'fy': fy - y0, 'theme': True})
+        if len(out) >= max_n * 2:
+            break
+    return out
 
 
 def template_foot(rec):

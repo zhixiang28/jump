@@ -369,8 +369,12 @@ class Esp:
         self.client = None
         self.done = asyncio.Event()
         self.on_angles = None          # 收到 ESP 回报角度（A<静止>,<压下>）时呼叫 on_angles(静止, 压下)
-        self.on_lost = None            # 蓝牙意外断开时呼叫 on_lost()（自己呼叫 close() 断开的不算）
+        self.on_lost = None            # 蓝牙意外断开时呼叫 on_lost(info)（自己呼叫 close() 断开的不算）
+        self.on_msg = None             # 收到其他讯息时呼叫 on_msg(讯息)（例如之后韧体回报的开机原因）
         self.closing = False
+        self.lock = None               # 一次只送一个指令（Windows 蓝牙同时写两个会出错，看起来像断线）
+        self.press_t0 = None           # 正在按压：按下的时间（断线时用来判断是不是 servo 电流造成 ESP32 重开机）
+        self.connected_t = None
 
     async def connect(self):
         from bleak import BleakClient, BleakScanner
@@ -389,10 +393,16 @@ class Esp:
             if self.closing:
                 return
             print('\n⚠ 蓝牙断开')
+            now = time.time()
+            info = {'during_press': self.press_t0 is not None,
+                    'since_press_ms': round((now - self.press_t0) * 1000) if self.press_t0 else None,
+                    'connected_s': round(now - self.connected_t, 1) if self.connected_t else None}
             if self.on_lost:
-                self.on_lost()
+                self.on_lost(info)
         self.client = BleakClient(dev, disconnected_callback=lost)
         await self.client.connect()
+        self.lock = asyncio.Lock()
+        self.connected_t = time.time()
         loop = asyncio.get_running_loop()
 
         def on_notify(_, data):
@@ -405,23 +415,42 @@ class Esp:
                     self.on_angles(r, p)
                 except ValueError:
                     pass
+            elif self.on_msg and msg.strip():
+                self.on_msg(msg.strip())   # 其他讯息（例如韧体之后加的开机原因「R…」）都记下来
 
         await self.client.start_notify(TX, on_notify)
         print(f'已连接 {dev.name or dev.address}')
 
+    async def _write(self, data):
+        """写一个指令。暂时性的错误（连线还在）等一下重送一次，不要马上当成断线。"""
+        try:
+            await self.client.write_gatt_char(RX, data, response=True)
+        except Exception:
+            if not (self.client and self.client.is_connected):
+                raise
+            await asyncio.sleep(0.1)
+            await self.client.write_gatt_char(RX, data, response=True)
+
     async def press(self, ms):
-        """按 ms 毫秒。回传 True = ESP 有回 D（按完）；False = 没回（按时间估，可能没按到）。"""
-        self.done.clear()
-        await self.client.write_gatt_char(RX, f'P{ms}'.encode(), response=True)
-        try:   # 等 ESP 回 D（按完）；没回就按时间估
-            await asyncio.wait_for(self.done.wait(), timeout=ms / 1000 + 3)
-            return True
-        except asyncio.TimeoutError:
-            return False
+        """按 ms 毫秒。回传 True = ESP 有回 D（按完）；False = 没回（按时间估，可能没按到）。
+        按的时候别的指令（拖滑杆的 M、自动调角度的 A）会排队等按完才送。"""
+        async with self.lock:
+            self.done.clear()
+            self.press_t0 = time.time()
+            try:
+                await self._write(f'P{ms}'.encode())
+                try:   # 等 ESP 回 D（按完）；没回就按时间估
+                    await asyncio.wait_for(self.done.wait(), timeout=ms / 1000 + 3)
+                    return True
+                except asyncio.TimeoutError:
+                    return False
+            finally:
+                self.press_t0 = None
 
     async def send(self, cmd):
-        """直接送一个指令（M<角度> 即时转动、A<静止>,<压下> 存角度、G 读角度）。"""
-        await self.client.write_gatt_char(RX, cmd.encode(), response=True)
+        """直接送一个指令（M<角度> 即时转动、A<静止>,<压下> 存角度、G 读角度）。一次只送一个。"""
+        async with self.lock:
+            await self._write(cmd.encode())
 
     async def close(self):
         self.closing = True
