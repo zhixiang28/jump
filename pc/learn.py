@@ -217,15 +217,36 @@ def ncc_map(img, t):
     return num / (np.sqrt(var) * tn)
 
 
-def ncc_at(img, t, x, y):
+def ncc_at(img, t, x, y, m=None):
+    """m：样板的遮罩（1 = 小人、0 = 背景）。有遮罩就只比小人那些像素，背景换颜色也不影响。"""
     h, w = t.shape[:2]
     win = img[y:y + h, x:x + w]
     if win.shape[:2] != (h, w):
         return -1.0
-    a = win - win.mean()
-    b = t - t.mean()
+    if m is None:
+        a = win - win.mean()
+        b = t - t.mean()
+    else:
+        mm = m[..., None]
+        n = 3 * float(m.sum())
+        if n < 1:
+            return -1.0
+        a = (win - (win * mm).sum() / n) * mm
+        b = (t - (t * mm).sum() / n) * mm
     d = math.sqrt(float((a * a).sum() * (b * b).sum()))
     return float((a * b).sum() / d) if d > 1e-6 else -1.0
+
+
+def char_mask(crop):
+    """样板里哪些像素是小人（1）、哪些是背景（0）。背景 = 跟样板外框中位颜色很接近的像素。
+    游戏换了背景颜色（11/18 绿色 → 12/8 蓝紫色夜晚）时，只比小人本身就还认得出来。"""
+    border = np.concatenate([crop[0], crop[-1], crop[:, 0], crop[:, -1]])
+    bg = np.median(border, axis=0)
+    m = np.abs(crop - bg).sum(2) > 60
+    frac = float(m.mean())
+    if not 0.08 <= frac <= 0.92:                   # 分不出来（例如背景很花）：整块都比
+        return np.ones(crop.shape[:2])
+    return _dilate(m).astype(np.float64)
 
 
 # ================================================================ 小人
@@ -255,14 +276,48 @@ def build_templates(store, max_n=12, scan=60):
         crop = img[y0:y1, x0:x0 + tw]
         if any(ncc_at(crop, T['t'], 0, 0) > 0.93 for T in tpls):
             continue                       # 这个姿势已经有了
-        tpls.append({'t': crop, 'fx': fx - x0, 'fy': fy - y0})
-        tpls.append({'t': crop[:, ::-1].copy(), 'fx': tw - (fx - x0), 'fy': fy - y0})
+        m = char_mask(crop)
+        tpls.append({'t': crop, 'm': m, 'fx': fx - x0, 'fy': fy - y0})
+        tpls.append({'t': crop[:, ::-1].copy(), 'm': m[:, ::-1].copy(), 'fx': tw - (fx - x0), 'fy': fy - y0})
         if len(tpls) >= max_n * 2:
             break
         scan -= 1
         if scan <= 0:
             break
-    return tpls
+    return tpls + theme_templates(store, tpls)
+
+
+def theme_templates(store, have, max_n=6):
+    """游戏换了画面（例如 12/8 换成夜晚：打光不同，小人的颜色也变了）、现有模板比对分数偏低时，
+    从「拿到 Perfect 的 AI 跳」切新画面的小人模板。拿到 Perfect = 那一跳找到的脚一定是对的，不会越学越歪。
+    （夜晚影片测试：只用旧模板分数中位数 0.71，加了夜晚模板 0.88）"""
+    ai = [r for r in store.recs if r.get('auto') and r.get('pred')][-20:]
+    if len(ai) < 10 or float(np.median([r['pred'].get('score') or 0 for r in ai])) >= 0.8:
+        return []                                  # 现有模板认得很好，不用
+    out = []
+    tw, th = round(TPL_W * NW), round((TPL_TOP - TPL_BOTTOM) * NW)
+    for rec in reversed(store.recs[-150:]):
+        p = rec.get('pred') or {}
+        if not rec.get('auto') or (rec.get('score_gain') or 0) < 5 or (p.get('score') or 0) < 0.6 or rec.get('aim'):
+            continue
+        try:
+            img = as_arr(store.shot(rec), NW)
+        except Exception:  # noqa: BLE001
+            continue
+        fx, fy = p['foot'][0] * NW, p['foot'][1] * NW
+        x0, y1 = round(fx - tw / 2), round(fy - TPL_BOTTOM * NW)
+        y0 = y1 - th
+        if x0 < 0 or y0 < 0 or x0 + tw > img.shape[1] or y1 > img.shape[0]:
+            continue
+        crop = img[y0:y1, x0:x0 + tw]
+        if any(ncc_at(crop, T['t'], 0, 0, T.get('m')) > 0.93 for T in have + out):
+            continue
+        m = char_mask(crop)
+        out.append({'t': crop, 'm': m, 'fx': fx - x0, 'fy': fy - y0, 'theme': True})
+        out.append({'t': crop[:, ::-1].copy(), 'm': m[:, ::-1].copy(), 'fx': tw - (fx - x0), 'fy': fy - y0, 'theme': True})
+        if len(out) >= max_n * 2:
+            break
+    return out
 
 
 def template_foot(rec):
@@ -292,10 +347,17 @@ def _tpl_fft(T, shape):
         if len(_TPL_FFT) > 64:
             _TPL_FFT.clear()
         t = T['half']
-        tz = t - t.mean()
+        mh = T.get('mh')
+        if mh is None:
+            mh = T['mh'] = (half(np.repeat((T['m'] if 'm' in T else np.ones(T['t'].shape[:2]))[..., None] * 255, 3, 2))[..., 0]
+                            > 127).astype(np.float64)
+        n = 3 * float(mh.sum())
+        mu = float((t * mh[..., None]).sum()) / max(n, 1.0)
+        tz = (t - mu) * mh[..., None]                # 只留小人的像素（背景 = 0）
         tn = math.sqrt(float((tz ** 2).sum()))
         Gs = [np.conj(np.fft.rfft2(tz[..., c], shape)) for c in range(3)]
-        hit = (Gs, t.shape[0], t.shape[1], tn)
+        GM = np.conj(np.fft.rfft2(mh, shape))
+        hit = (Gs, GM, t.shape[0], t.shape[1], tn, n)
         _TPL_FFT[key] = hit
     return hit
 
@@ -311,19 +373,19 @@ def find_char(im, tpls, y_range=(0.38, 0.85)):
     reg = small[ya:yb]
     Hr, Wr = reg.shape[:2]
     F = [np.fft.rfft2(reg[..., c]) for c in range(3)]
-    cS = np.pad(reg.sum(2).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
-    cSS = np.pad((reg ** 2).sum(2).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    FS = np.fft.rfft2(reg.sum(2))                    # 遮罩版 NCC：样板每个位置盖到的像素和、平方和
+    FS2 = np.fft.rfft2((reg ** 2).sum(2))
     best = None
     for i, T in enumerate(tpls):
         if 'half' not in T:
             T['half'] = half(T['t'])
-        Gs, h, w, tn = _tpl_fft(T, (Hr, Wr))
-        if h > Hr or w > Wr or tn < 1e-6:
+        Gs, GM, h, w, tn, n = _tpl_fft(T, (Hr, Wr))
+        if h > Hr or w > Wr or tn < 1e-6 or n < 1:
             continue
-        num = np.fft.irfft2(F[0] * Gs[0] + F[1] * Gs[1] + F[2] * Gs[2], (Hr, Wr))[:Hr - h + 1, :Wr - w + 1]
-        n = h * w * 3
-        s1 = cS[h:, w:] - cS[:-h, w:] - cS[h:, :-w] + cS[:-h, :-w]
-        s2 = cSS[h:, w:] - cSS[:-h, w:] - cSS[h:, :-w] + cSS[:-h, :-w]
+        cut = (slice(0, Hr - h + 1), slice(0, Wr - w + 1))
+        num = np.fft.irfft2(F[0] * Gs[0] + F[1] * Gs[1] + F[2] * Gs[2], (Hr, Wr))[cut]
+        s1 = np.fft.irfft2(FS * GM, (Hr, Wr))[cut]
+        s2 = np.fft.irfft2(FS2 * GM, (Hr, Wr))[cut]
         m = num / (np.sqrt(np.maximum(s2 - s1 * s1 / n, 1e-6)) * tn)
         y, x = np.unravel_index(int(np.argmax(m)), m.shape)
         sc = float(m[y, x])
@@ -337,7 +399,7 @@ def find_char(im, tpls, y_range=(0.38, 0.85)):
     bs, bx, by = -2.0, 2 * x, 2 * y
     for dy in range(-4, 5):
         for dx in range(-4, 5):
-            sc = ncc_at(big, T['t'], 2 * x + dx, 2 * y + dy)
+            sc = ncc_at(big, T['t'], 2 * x + dx, 2 * y + dy, T.get('m'))
             if sc > bs:
                 bs, bx, by = sc, 2 * x + dx, 2 * y + dy
     foot = ((bx + T['fx']) / NW, (by + T['fy']) / NW)
@@ -1069,10 +1131,11 @@ TOUCH_GLITCH = 0.15     # 偏超过 15%：多半是按压没被完整认到（�
 
 def is_result_screen(im):
     """游戏结束后跳出来的结果视窗（「Keep Jumping」、折扣券…）：整个画面被盖暗。
-    结果视窗平均亮度约 72～79，正常游戏画面 161 以上（427 张截图）。"""
+    结果视窗平均亮度约 30～79；正常游戏画面：绿色背景 161 以上、蓝紫色夜晚背景 117～133。"""
     if im is None:
         return False
-    return float(np.asarray(im.convert('L').resize((54, 120)), dtype=np.float32).mean()) < 120
+    # 12/8 换成蓝紫色夜晚背景：正常画面亮度 117～133（以前绿色 161 以上），结果视窗 30～79 → 门槛 95
+    return float(np.asarray(im.convert('L').resize((54, 120)), dtype=np.float32).mean()) < 95
 
 
 def scene_small(im):
