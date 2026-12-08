@@ -229,6 +229,24 @@ def screenshot(adb, tries=3):
     raise RuntimeError(f'试了 {tries} 次都失败（{last}）。检查 USB 线、手机是否解锁亮着')
 
 
+def phone_temp(adb):
+    """手机温度（电池温度，°C）和系统的过热等级（0 = 正常，越大越热）。读不到回传 (None, None)。"""
+    temp = status = None
+    try:
+        out = run([adb, 'shell', 'dumpsys', 'battery'], timeout=8, text=True).stdout
+        for line in out.splitlines():
+            if line.strip().startswith('temperature:'):
+                temp = int(line.split(':')[1]) / 10.0
+        out = run([adb, 'shell', 'dumpsys', 'thermalservice'], timeout=8, text=True).stdout
+        for line in out.splitlines():
+            if line.strip().startswith('Thermal Status:'):
+                status = int(line.split(':')[1])
+                break
+    except Exception:  # noqa: BLE001
+        pass
+    return temp, status
+
+
 def keep_awake(adb):
     """接着 USB 时让手机不要休眠（屏幕暗掉时截图常会卡住）。回传原本的设定，结束时用 restore_awake 还原。"""
     try:

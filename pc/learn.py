@@ -1212,10 +1212,27 @@ def _miss_x(rec):
     return 1 if err * side > 0 else -1             # 往右跳跳过头 / 往左跳不够远 = 偏右
 
 
+def press_residual(rec, cfg):
+    """这一跳实际跳的距离，比「这个按压时间照校准应该跳多远」多（+）或少（-）几个单位。
+    很负（< -20）= 按压没问题但游戏少算了蓄力（12/8：没拿到 Perfect 的都是这种，约 -36，手机越热越多）。"""
+    land = rec.get('land') or {}
+    if 'traveled' not in land or not cfg.get('k'):
+        return None
+    side = _jump_side(rec)
+    cw = (rec.get('pred') or {}).get('cur_width') or 0
+    small = 1.0 if 0 < cw < SMALL_FACE else 0.0
+    expect = (rec['ms'] - cfg['b'] - cfg.get('k_side', 0) * side - cfg.get('k_small', 0) * small) / cfg['k']
+    return land['traveled'] - expect
+
+
 def x_shift_update(cfg, rec):
-    """跳完、知道有没有 Perfect 之后呼叫。回传新的 x_shift，或 None（不用改）。"""
+    """跳完、知道有没有 Perfect 之后呼叫。回传新的 x_shift，或 None（不用改）。
+    「游戏少算蓄力」的短跳不算：它不是瞄偏，拿来修左右只会越修越歪（12/8 一局从 0 涨到 17）。"""
     mx = _miss_x(rec)
     if not mx:
+        return None
+    res = press_residual(rec, cfg)
+    if res is not None and res < -20:
         return None
     new = float(cfg.get('x_shift', 0)) - mx * X_SHIFT_STEP
     return round(max(-X_SHIFT_MAX, min(X_SHIFT_MAX, new)), 1)
@@ -1364,6 +1381,7 @@ def export(store, cfg, extra_info=None, all_shots=False):
         f'手机没反应的按压：{sum(1 for r in recs if r.get("no_jump"))} 次（共 {len(recs)} 跳）',
         f'跳跌倒（游戏结束）：{sum(1 for r in recs if r.get("fell"))} 次',
         touch_summary(recs),
+        phone_summary(recs),
         f'目前 k = {cfg.get("k")}, b = {cfg.get("b")}, 跳跃角度 {cfg.get("jump_angle_deg")}°, 投影 {cfg.get("gui_proj")}',
         '落点拟合：' + (f'k = {fl["k"]:.4f}, b = {fl["b"]:.1f}, 左右修正 {fl["k_side"]:+.1f} ms, 高度修正 {fl["k_foot"]:+.1f}'
                        f'（{fl["terms"]}，{fl["n"]} 跳，±{fl["rms"]:.1f} ms，另一半资料测 ±{fl["cv"]:.1f} ms）' if fl else '资料不够'),
@@ -1419,6 +1437,22 @@ def touch_summary(recs):
     dl = np.array([r['touch']['touch_delay_ms'] for r in ok])
     return (f'手机触控纪录：{len(t)} 跳，没认到 {miss} 次；手机认到的按压比要求的多 {np.median(d):+.0f} ms'
             f'（±{np.std(d):.0f}，最少 {d.min():+.0f}、最多 {d.max():+.0f}）；下指令到碰到屏幕 {np.median(dl):.0f} ms（±{np.std(dl):.0f}）')
+
+
+def phone_summary(recs):
+    """手机温度、按压期间的帧率、「游戏少算蓄力」的短跳（导出 summary 用）。"""
+    ai = [r for r in recs if r.get('auto')]
+    temps = [r['temp'] for r in ai if r.get('temp') is not None]
+    fps = [r['press_fps'] for r in ai if r.get('press_fps') is not None]
+    res = [r['press_res'] for r in ai if r.get('press_res') is not None]
+    parts = []
+    if temps:
+        parts.append(f'手机温度 {min(temps):.1f}～{max(temps):.1f}°C（过热等级最高 {max((r.get("thermal") or 0) for r in ai)}）')
+    if fps:
+        parts.append(f'按压期间画面 {np.median(fps):.0f} 帧/秒（最低 {min(fps):.0f}）')
+    if res:
+        parts.append(f'游戏少算蓄力的短跳 {sum(1 for v in res if v < -20)} 次（共 {len(res)} 跳）')
+    return '手机状况：' + ('，'.join(parts) if parts else '没有资料')
 
 
 def _event_time(line):

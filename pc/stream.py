@@ -63,7 +63,9 @@ def ensure_server():
 
 
 class ScrcpyStream:
-    def __init__(self, adb, max_size=1920, bit_rate=12_000_000, max_fps=30, port=27183, connect=None):
+    # 12/8：手机越玩越热、游戏掉帧时，按同样久小人会跳得比较近（蓄力是一帧一帧加的）。
+    # 串流降到 1280 高、20 帧、4 Mbps，减轻手机编码的负担（程式判断画面只用到 540 宽，不影响准确度）
+    def __init__(self, adb, max_size=1280, bit_rate=4_000_000, max_fps=20, port=27183, connect=None):
         self.adb = adb
         self.max_size = max_size
         self.bit_rate = bit_rate
