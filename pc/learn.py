@@ -284,7 +284,36 @@ def build_templates(store, max_n=12, scan=60):
         scan -= 1
         if scan <= 0:
             break
-    return tpls + theme_templates(store, tpls)
+    return tpls + taught_templates(store, tpls) + theme_templates(store, tpls)
+
+
+def taught_templates(store, have, max_n=6):
+    """AI 当时认不出小人（没有预测，或比对分数很低）、你手动画的那几跳：一定学进去。
+    （模板是「最早的先学」，名额满了以后新姿势会进不来；12/8 小人站在椰子树小岛上背对镜头，AI 就认不出）"""
+    out = []
+    tw, th = round(TPL_W * NW), round((TPL_TOP - TPL_BOTTOM) * NW)
+    for rec in reversed(store.recs[-150:]):
+        p = rec.get('pred') or {}
+        if rec.get('auto') or (p.get('foot') and (p.get('score') or 0) >= 0.6):
+            continue
+        try:
+            img = as_arr(store.shot(rec), NW)
+        except Exception:  # noqa: BLE001
+            continue
+        fx, fy = rec['a'][0] * NW, rec['a'][1] * NW
+        x0, y1 = round(fx - tw / 2), round(fy - TPL_BOTTOM * NW)
+        y0 = y1 - th
+        if x0 < 0 or y0 < 0 or x0 + tw > img.shape[1] or y1 > img.shape[0]:
+            continue
+        crop = img[y0:y1, x0:x0 + tw]
+        if any(ncc_at(crop, T['t'], 0, 0, T.get('m')) > 0.93 for T in have + out):
+            continue
+        m = char_mask(crop)
+        out.append({'t': crop, 'm': m, 'fx': fx - x0, 'fy': fy - y0, 'taught': True})
+        out.append({'t': crop[:, ::-1].copy(), 'm': m[:, ::-1].copy(), 'fx': tw - (fx - x0), 'fy': fy - y0, 'taught': True})
+        if len(out) >= max_n * 2:
+            break
+    return out
 
 
 def theme_templates(store, have, max_n=6):
@@ -973,15 +1002,22 @@ def sane_calibration(cfg):
 MS_SPREAD_FOR_B = 150                                # 按压时间至少要有这么大的差别，才重新估 b
 
 
-def touch_glitch(rec):
-    """手机认到的按压时间跟要求的差太多（> 40 ms）：触控笔这一下没按好，不拿来校准。"""
+def touch_offset(recs):
+    """平常手机认到的按压比要求的多几 ms（最近 100 跳的中位数）。旧触控笔约 -14、v6 触控笔约 +14。"""
+    d = [r['touch']['touch_ms'] - r['ms'] for r in recs[-100:] if 'touch_ms' in (r.get('touch') or {})]
+    return float(np.median(d)) if len(d) >= 10 else 0.0
+
+
+def touch_glitch(rec, offset=0.0):
+    """手机认到的按压时间跟平常差太多（> 40 ms）：触控笔这一下没按好，不拿来校准。"""
     t = rec.get('touch') or {}
-    return 'touch_ms' in t and abs(t['touch_ms'] - rec['ms'] + 14) > 40      # 平常手机认到的比要求的少约 14 ms
+    return 'touch_ms' in t and abs(t['touch_ms'] - rec['ms'] - offset) > 40
 
 
 def _land_recs(store, cfg, n):
     since = (cfg or {}).get('calib_since', 0) or 0   # 「调整了装置」之后的资料才算
-    return [r for r in store.recs if r.get('land') and (r.get('t_press') or 0) >= since and not touch_glitch(r)][-n:]
+    off = touch_offset(store.recs)
+    return [r for r in store.recs if r.get('land') and (r.get('t_press') or 0) >= since and not touch_glitch(r, off)][-n:]
 
 
 def fit_land(store, n=80, cfg=None):

@@ -223,6 +223,9 @@ class App:
         if self.cfg.get('hw_version') != 6:
             self.cfg.update(hw_version=6, auto_angle=False)
             self.cfg.pop('servo_push_base', None)
+        if not self.cfg.get('x_shift_reset_1208'):
+            # 12/8：旧硬件 / 旧画面学到的左右修正（14.2）在 v6 + 夜晚画面会让往左跳偏近、往右跳偏远（重算：+5 94.2% → 96.0%）
+            self.cfg.update(x_shift=0.0, x_shift_reset_1208=True)
         self.cfg.setdefault('auto_angle', False)
         self.v_auto_angle = check(c, '自动微调压下角度（v6 硬件不需要，预设关；打开的话最多 +2°）', 'auto_angle')
         self.cfg.setdefault('auto_update', True)
@@ -1171,6 +1174,7 @@ class App:
     def device_changed(self):
         """你调整了装置（例如换了按压角度）：之前的落点资料不再拿来校准，用新的资料快速重学。"""
         self.cfg['calib_since'] = time.time()
+        self.cfg['x_shift'] = 0.0                       # 左右修正也重新学（旧装置学到的不一定适用）
         if not learn.sane_calibration(self.cfg):
             self.cfg.update(k=learn.K_DEFAULT, b=learn.B_DEFAULT, k_side=0, k_foot=0)
         jb.save_config(self.cfg)
