@@ -1053,6 +1053,7 @@ class App:
                     return
                 if self.cur_rec is not None and self.cur_rec.get('ms') == ms:
                     self.cur_rec['wait_s'] = round(time.time() - t_rel, 2)   # 按完到量落点等了几秒
+                    self.cur_rec['wait_how'] = getattr(st, 'wait_how', '')
                 self.after_shot(im, None)
             self.bg(lambda: st.wait_jump(t_rel), got)
             return
