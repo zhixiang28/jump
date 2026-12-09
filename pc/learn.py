@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import time
+import weakref
 import zipfile
 from collections import deque
 
@@ -185,9 +186,27 @@ class Store:
 
 
 # ================================================================ 影像工具
+_ARR_CACHE = {}
+
+
 def as_arr(im, width):
+    """缩成宽 width 的浮点阵列。同一张图同一个宽度常被要好几次（找小人、目标、分数…），算过就记住（唯读）。"""
+    key = (id(im), width)
+    hit = _ARR_CACHE.get(key)
+    if hit is not None and hit[0]() is im:
+        return hit[1]
     h = round(im.height * width / im.width)
-    return np.asarray(im.resize((width, h), Image.BILINEAR), dtype=np.float64)
+    a = np.asarray(im.resize((width, h), Image.BILINEAR), dtype=np.float64)
+    a.setflags(write=False)
+    try:
+        ref = weakref.ref(im)
+    except TypeError:
+        return a
+    if len(_ARR_CACHE) > 16:
+        for k in [k for k, v in _ARR_CACHE.items() if v[0]() is None] or list(_ARR_CACHE)[:8]:
+            _ARR_CACHE.pop(k, None)
+    _ARR_CACHE[key] = (ref, a)
+    return a
 
 
 def box_sum(a, h, w):
@@ -426,11 +445,18 @@ def find_char(im, tpls, y_range=(0.38, 0.85)):
     T = tpls[i]
     big = as_arr(im, NW)
     bs, bx, by = -2.0, 2 * x, 2 * y
-    for dy in range(-4, 5):
-        for dx in range(-4, 5):
+    for dy in range(-4, 5, 2):                       # 先隔一格找（25 个位置），再在最好的附近细找（8 个）
+        for dx in range(-4, 5, 2):
             sc = ncc_at(big, T['t'], 2 * x + dx, 2 * y + dy, T.get('m'))
             if sc > bs:
                 bs, bx, by = sc, 2 * x + dx, 2 * y + dy
+    cx, cy = bx, by
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx or dy:
+                sc = ncc_at(big, T['t'], cx + dx, cy + dy, T.get('m'))
+                if sc > bs:
+                    bs, bx, by = sc, cx + dx, cy + dy
     foot = ((bx + T['fx']) / NW, (by + T['fy']) / NW)
     # 第二道检查：小人一定戴红色毛线帽。比对分数会因为姿势（背面 / 侧面）掉到 0.4 左右，
     # 但位置其实是对的；这时看找到的位置上方有没有帽子的红色。
