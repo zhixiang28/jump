@@ -649,6 +649,7 @@ class App:
             return
         self.shot_fail = 0
         self.img = im
+        self.img_t = time.time()
         self.render()
         self.pred = None
         self.draw()
@@ -1036,6 +1037,25 @@ class App:
         def done():
             self.busy = False; self.press_btn.config(state='normal')
             self.line = None; self.recalc(); self.refresh(stable=True)   # 等镜头停下来再截图（才能量落点）
+
+        st = jb.STREAM
+        if self.cfg.get('fast_wait', True) and st is not None and st.alive and not self.grabbing:
+            # 有串流：看着画面，这一跳的动画（约 0.5 秒）一结束就量，不用固定等 wait_after 秒
+            t_rel = time.time()
+            self.grabbing = True
+
+            def got(im, err):
+                self.busy = False; self.press_btn.config(state='normal')
+                self.line = None; self.recalc()
+                if im is None or err:                   # 串流刚好断了：照旧的方式（截图）
+                    self.grabbing = False
+                    self.refresh(stable=True)
+                    return
+                if self.cur_rec is not None and self.cur_rec.get('ms') == ms:
+                    self.cur_rec['wait_s'] = round(time.time() - t_rel, 2)   # 按完到量落点等了几秒
+                self.after_shot(im, None)
+            self.bg(lambda: st.wait_jump(t_rel), got)
+            return
         self.root.after(int(self.cfg['wait_after'] * 1000), done)
 
     # ------------------------------------------------------------ 学习 / AI
@@ -1430,6 +1450,7 @@ class App:
             extra = self.press_extra()
             extra['aim'] = round(aim, 1)
             extra['idle'] = round(min(idle, 99.0), 2)
+            extra['think_s'] = round(time.time() - getattr(self, 'img_t', time.time()), 2)   # 拿到画面到按下去花几秒
             extra['wake'] = wake
             if ending:
                 extra['end_game'] = True
