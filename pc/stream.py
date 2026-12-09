@@ -31,6 +31,8 @@ SERVER_URL = f'https://github.com/Genymobile/scrcpy/releases/download/v{SERVER_V
 SERVER_SHA256 = 'a0f70b20aa4998fbf658c94118cd6c8dab6abbb0647a3bdab344d70bc1ebcbb8'
 DEVICE_PATH = '/data/local/tmp/scrcpy-server-servo.jar'
 MOTION_THR = 3.0          # 小图（64×140 灰阶）平均差超过这个值 = 画面在动（雪花飘只会差一点点）
+BLOCK_THR = 25.0          # 任何一个 8×8 小区块平均差超过这个 = 有东西在动（小人在空中飞、新平台掉下来）
+                          # 影片量的（20 fps）：静止时最大的区块约 4~12（雪花、光圈），小人飞 / 平台掉下来 40~150
 STALL_SEC = 3.0           # 等画面时，这么久完全没收到新画面 = 串流卡住了（游戏有雪花在飘，正常一直会有新画面）
 
 
@@ -60,6 +62,18 @@ def ensure_server():
     except Exception as e:  # noqa: BLE001
         return None, (f'下载 scrcpy-server 失败（{e}）。可以手动下载 {SERVER_URL} '
                       f'放到 pc 资料夹（档名 scrcpy-server-v{SERVER_VERSION}）')
+
+
+def is_motion(a, b):
+    """两张小灰阶图（140×64）之间：整张在动（镜头移），或某一块在动（小人飞、平台掉下来）。
+    只看整张平均会漏掉：小人在空中、平台还在往下掉时整张只差 1~2，以前就会太早量（平台还没下来）。"""
+    d = np.abs(a - b)
+    if float(d.mean()) > MOTION_THR:
+        return True
+    h = d.shape[0] // 8 * 8
+    w = d.shape[1] // 8 * 8
+    blk = d[:h, :w].reshape(h // 8, 8, w // 8, 8).mean(axis=(1, 3))
+    return float(blk.max()) > BLOCK_THR
 
 
 class ScrcpyStream:
@@ -218,7 +232,7 @@ class ScrcpyStream:
         small = fr.reformat(width=64, height=140, format='gray').to_ndarray().astype(np.float32)
         now = time.time()
         with self.lock:
-            if self.prev_small is not None and float(np.abs(small - self.prev_small).mean()) > MOTION_THR:
+            if self.prev_small is not None and is_motion(small, self.prev_small):
                 self.last_motion = now
             self.prev_small = small
             self.frame = fr
