@@ -493,15 +493,25 @@ class App:
             messagebox.showerror('找不到 adb', '找不到 adb.exe。\n请下载 SDK Platform-Tools 解压到 C:\\platform-tools，'
                                  '或在 jump_config.json 的 "adb" 写完整路径。')
             return
+        self.checked = False
+        if not self.stream_watch:
+            # 背景重连一开程式就启动，不管第一次有没有找到手机（12/9 23:16：开程式时手机刚好没连上，
+            # 串流、触控纪录、温度整局都没开，一直用截图，每跳 6 秒）
+            self.stream_watch = True
+            threading.Thread(target=self.stream_watchdog, daemon=True).start()
+
         def check():
-            err = jb.check_device(self.adb)
-            if not err:
-                self.awake_old = jb.keep_awake(self.adb)   # 接着 USB 时手机不休眠（暗掉时截图常卡住）
-                self.start_stream()
-                self.start_touch()
-                if not (jb.STREAM and jb.STREAM.alive):
-                    jb.pick_screencap_mode(self.adb)   # 没有串流：测一下哪种截图方式比较快
-            return err
+            try:
+                err = jb.check_device(self.adb)
+                if not err:
+                    self.awake_old = jb.keep_awake(self.adb)   # 接着 USB 时手机不休眠（暗掉时截图常卡住）
+                    self.start_stream()
+                    self.start_touch()
+                    if not (jb.STREAM and jb.STREAM.alive):
+                        jb.pick_screencap_mode(self.adb)   # 没有串流：测一下哪种截图方式比较快
+                return err
+            finally:
+                self.checked = True                    # 背景重连这时才开始接手
         self.bg(check, self.after_check)
         self.live_tick()
 
@@ -549,40 +559,52 @@ class App:
         self.store.event('touch_monitor', ok=ok, err=self.touch.error[:200])
 
     def stream_watchdog(self):
-        """串流一断就马上在背景重开（不用等下一次截图才发现）。连续失败才慢慢拉长间隔。"""
-        fails = 0
+        """串流一断就马上在背景重开（不用等下一次截图才发现）。连续失败才慢慢拉长间隔。
+        出错也不能停（以前一个例外就整个停掉，之后再也不重连）：记下来，等一下继续。"""
+        self._wd_fails = 0
         while not self.closing:
             time.sleep(0.5)
-            if self.adb and time.time() - getattr(self, 'temp_t', 0) > 60:   # 每分钟读一次手机温度
-                self.temp_t = time.time()
-                self.phone_t, self.phone_thermal = jb.phone_temp(self.adb)
-            if self.touch is not None and not self.touch.alive and time.time() - getattr(self, 'touch_tried', 0) > 20:
-                self.start_touch()                       # 读触控的 adb 断了（手机拔掉又插上…）：重开
-            if not self.cfg.get('use_stream', True):
-                continue                                 # 串流关掉了：只顾触控纪录和温度
-            st = jb.STREAM
-            if st is not None and st.alive:
-                fails = 0
-                self.stream_alive_t = time.time()
-                continue
-            if self.closing:
-                break
-            if st is not None and not getattr(st, 'reported', False):
-                st.reported = True
-                self.store.event('stream_lost', err=st.describe_error()[:300], frames=st.frames)
-                self.q.put(lambda: self.status('影像串流断了，背景重新连接中…（这一跳先用截图）', 'warn'))
-            wait = min(30, 2 * fails)               # 0, 2, 4 … 最多 30 秒试一次
-            if time.time() - self.stream_tried < wait:
-                continue
-            self.start_stream()
-            if jb.STREAM is not None and jb.STREAM.alive:
-                fails = 0
-                self.q.put(lambda: self.status(f'影像串流重新连上了（{self.source_info}）', 'ok'))
-                self.q.put(self.update_learn)
-            else:
-                fails += 1
-                if fails in (1, 5) or fails % 20 == 0:
-                    self.q.put(lambda: self.status('⚠ 没有影像串流：现在用截图（比较慢、比较不准）。检查手机 USB 线，程式会自动重连', 'warn'))
+            if not getattr(self, 'checked', True) or not self.adb:
+                continue                                 # 开程式的检查还没做完：先不要跟它抢
+            try:
+                self._watch_once()
+            except Exception as e:  # noqa: BLE001
+                self.store.event('watchdog_err', err=repr(e)[:300])
+                time.sleep(5)
+
+    def _watch_once(self):
+        if time.time() - getattr(self, 'temp_t', 0) > 60:   # 每分钟读一次手机温度
+            self.temp_t = time.time()
+            self.phone_t, self.phone_thermal = jb.phone_temp(self.adb)
+        if (self.touch is None or not self.touch.alive) and time.time() - getattr(self, 'touch_tried', 0) > 20:
+            self.start_touch()                       # 读触控的 adb 断了 / 开程式时没开成：重开
+        if not self.cfg.get('use_stream', True):
+            return                                   # 串流关掉了：只顾触控纪录和温度
+        st = jb.STREAM
+        if st is not None and st.alive:
+            self._wd_fails = 0
+            self.stream_alive_t = time.time()
+            return
+        if self.closing:
+            return
+        if st is not None and not getattr(st, 'reported', False):
+            st.reported = True
+            self.store.event('stream_lost', err=st.describe_error()[:300], frames=st.frames)
+            self.q.put(lambda: self.status('影像串流断了，背景重新连接中…（这一跳先用截图）', 'warn'))
+        wait = min(30, 2 * self._wd_fails)           # 0, 2, 4 … 最多 30 秒试一次
+        if time.time() - self.stream_tried < wait:
+            return
+        self.start_stream()
+        if jb.STREAM is not None and jb.STREAM.alive:
+            self._wd_fails = 0
+            if self.awake_old is None:               # 开程式时没找到手机：现在补设「接着 USB 不休眠」
+                self.awake_old = jb.keep_awake(self.adb)
+            self.q.put(lambda: self.status(f'影像串流连上了（{self.source_info}）', 'ok'))
+            self.q.put(self.update_learn)
+        else:
+            self._wd_fails += 1
+            if self._wd_fails in (1, 5) or self._wd_fails % 20 == 0:
+                self.q.put(lambda: self.status('⚠ 没有影像串流：现在用截图（比较慢、比较不准）。检查手机 USB 线，程式会自动重连', 'warn'))
 
     def grab_stable(self, tries=8):
         """等画面停下来（镜头还在移动时，跳跃方向会是歪的）：连拍两张差不多才算。"""
