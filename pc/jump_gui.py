@@ -672,10 +672,10 @@ class App:
         self.shot_fail = 0
         self.img = im
         self.img_t = time.time()
-        self.render()
         self.pred = None
+        self.predict_async()                         # 先开始算（背景执行绪），再更新画面显示：省一点时间
+        self.render()
         self.draw()
-        self.predict_async()
 
     def render(self):
         im = self.img
@@ -1106,13 +1106,13 @@ class App:
         if 'units' in p:                             # k/b 可能刚被校准过：用最新的重算 ms
             p['ms'] = learn.ms_for(p['units'], p['side'], p['foot'][1], self.cfg, p.get('cur_width'))
         self.pred = p
-        self.draw(); self.update_learn()
         if self.v_play.get():
-            self.root.after(30, self.auto_step)              # 马上接着按：隔太久，手机 / servo 第一下会慢（跳太近）
+            self.auto_step()                         # 马上接着按（先按，画面 / 统计之后再更新）
+        self.draw(); self.update_learn()
 
     def handle_landing(self, land, pend, img=None, score_after=None, moved=None):
         jump, rec = pend
-        self.store.save_after(rec, img)                 # 跳完的画面也存起来（导出用）
+        threading.Thread(target=self.store.save_after, args=(rec, img), daemon=True).start()   # 跳完的画面也存起来（导出用；背景存，不耽误下一跳）
         if self.touch is not None and rec.get('t_press'):
             info = self.touch.claim(rec['t_press'], rec['ms'])   # 手机真的认到的按压时间
             if info:
