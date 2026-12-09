@@ -258,26 +258,40 @@ class ScrcpyStream:
                     self._img = img
         return img.copy()
 
-    def wait_jump(self, t_release, quiet=0.25, no_motion=1.6, timeout=4.0):
-        """按完之后等这一跳的动画（小人飞 + 镜头跟着移，约 0.5 秒）结束就回传画面，不用固定等 1.4 秒。
-        影片量的（20 fps）：放开后画面差一下子跳到 13 以上，慢慢降到 5 左右，镜头一停马上掉回 1~1.5（雪花）。
-        所以：放开后看到「在动」，再连续 quiet 秒没动 = 落地、镜头停了。
-        no_motion 秒都没动（这一下没被游戏认到？）：照平常「画面停下来」的方式回传。卡住 / 断掉回传 None。"""
+    def wait_jump(self, t_release, quiet=0.25, min_wait=0.7, no_motion=1.6, timeout=4.0):
+        """按完之后等这一跳的动画（小人飞约 0.45 秒 + 镜头跟着移约 0.5 秒）结束就回传画面，不用固定等 1.4 秒。
+        影片量的（20 fps）：落地后镜头一移，画面差一下子跳到 13 以上，慢慢降到 5 左右，镜头一停马上掉回 1~1.5（雪花）。
+        放开那一下小人 / 平台会回弹，也可能算成「在动」，所以只算放开 0.25 秒以后的动（那时小人在空中，镜头还没移），
+        而且至少等 min_wait 秒（不然会在小人还在空中时就拿画面，看不懂又要重看，反而更慢）。
+        no_motion 秒都没看到镜头移（这一下没被游戏认到？）：照平常「画面停下来」的方式回传。卡住 / 断掉回传 None。
+        self.wait_how 记下这次是怎么结束的（pan / no_motion / timeout）。"""
         t0 = time.time()
         n0 = self.frames
+        self.wait_how = 'timeout'
+        pan_from = t_release + 0.25
+        seen_pan = False
         while time.time() - t0 < timeout:
             if not self.alive:
+                self.wait_how = 'lost'
                 return None
             with self.lock:
                 now = time.time()
-                moved = self.last_motion >= t_release - 0.05
-                still = now - max(self.last_motion, t0)
+                lm = self.last_motion
+                still = now - max(lm, t0)
                 stalled = now - max(self.frame_t, t0) >= STALL_SEC
+            if lm >= pan_from:
+                seen_pan = True
             if stalled:
+                self.wait_how = 'stalled'
                 self.mark_stalled(f'{STALL_SEC:.0f} 秒没有新画面（串流卡住）')
                 return None
-            if self.frames > n0 and still >= quiet and (moved or now - t_release >= no_motion):
-                return self.latest()
+            if self.frames > n0 and still >= quiet and now - t_release >= min_wait:
+                if seen_pan:
+                    self.wait_how = 'pan'
+                    return self.latest()
+                if now - t_release >= no_motion:
+                    self.wait_how = 'no_motion'
+                    return self.latest()
             time.sleep(0.02)
         return self.latest()
 
