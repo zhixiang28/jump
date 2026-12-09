@@ -195,9 +195,14 @@ class App:
 
         # 状态卡
         c = card(colA, '状态')
-        self.st = tk.Label(c, text='', font=FONT, bg=CARD, fg=SUB, wraplength=340, justify='left', height=4,
+        self.st = tk.Label(c, text='', font=FONT, bg=CARD, fg=SUB, wraplength=340, justify='left', height=3,
                            anchor='nw')
         self.st.pack(fill='x')
+        # 前两则讯息（灰色小字、有时间）：状态跳得很快时还看得到刚才发生什么
+        self.st_hist = tk.Label(c, text='', font=('Microsoft YaHei UI', 9), bg=CARD, fg='#8b919b', wraplength=340,
+                                justify='left', height=4, anchor='nw')
+        self.st_hist.pack(fill='x', pady=(4, 0))
+        self.st_log = []           # 最近 3 则：(时间, 讯息, 种类)
 
         # 选项卡
         c = card(colA, '选项')
@@ -418,7 +423,17 @@ class App:
                      tags=(tag,))
 
     def status(self, t, kind=''):
+        """状态栏：最新一则用颜色显示，下面灰色小字留着前两则（附时间）。连续重复的讯息只更新、不占位置。"""
+        now = time.strftime('%H:%M:%S')
+        log = self.st_log
+        if log and log[-1][1] == t:
+            log[-1] = (now, t, kind)
+        else:
+            log.append((now, t, kind))
+            del log[:-3]
         self.st.config(text=t, fg={'ok': '#5fe08f', 'warn': '#ffc14d', 'err': '#ff7b66'}.get(kind, SUB))
+        older = [f'{ts}  {msg.splitlines()[0][:90]}' for ts, msg, _ in reversed(log[:-1])]
+        self.st_hist.config(text='\n'.join(older))
 
     def show_info(self):
         """目前的按压公式（只显示，不能手动改：由自动校准管理）。"""
