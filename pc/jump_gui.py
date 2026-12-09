@@ -1092,7 +1092,23 @@ class App:
             ch = learn.find_char(img, tpls)            # 小人只找一次，量落点和预测共用
             land = learn.landing(img, tpls, pend[0], ch=ch) if pend else None
             moved = learn.scene_diff(pend[0].get('before'), img) if pend else None
-            return learn.predict(img, tpls, self.cfg, self.store, ch=ch, mem=mem), land, learn.read_score(img), moved
+            p = learn.predict(img, tpls, self.cfg, self.store, ch=ch, mem=mem)
+            score = learn.read_score(img)
+            before = pend[1].get('score') if pend else None
+            st = jb.STREAM
+            if pend and before is not None and score == before and st is not None and st.alive:
+                # 12/10：画面停了，分数有时还没跳（约 15% 的跳）→ 这一跳没有判定、下一跳变成 +10。
+                # 落点照样用这张量，分数再从串流最新的画面读，最多等 0.7 秒（跌倒时分数不会变，就照旧）
+                t0 = time.time()
+                while time.time() - t0 < 0.7:
+                    time.sleep(0.05)
+                    im2 = st.latest()
+                    s2 = learn.read_score(im2) if im2 is not None else None
+                    if s2 is not None and s2 != before:
+                        score = s2
+                        pend[1]['score_late'] = round(time.time() - t0, 2)
+                        break
+            return p, land, score, moved
         self.bg(work, lambda res, err: self.after_pred(img, res, err, pend))
 
     def after_pred(self, img, res, err, pend=None):
