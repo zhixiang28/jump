@@ -258,6 +258,29 @@ class ScrcpyStream:
                     self._img = img
         return img.copy()
 
+    def wait_jump(self, t_release, quiet=0.25, no_motion=1.6, timeout=4.0):
+        """按完之后等这一跳的动画（小人飞 + 镜头跟着移，约 0.5 秒）结束就回传画面，不用固定等 1.4 秒。
+        影片量的（20 fps）：放开后画面差一下子跳到 13 以上，慢慢降到 5 左右，镜头一停马上掉回 1~1.5（雪花）。
+        所以：放开后看到「在动」，再连续 quiet 秒没动 = 落地、镜头停了。
+        no_motion 秒都没动（这一下没被游戏认到？）：照平常「画面停下来」的方式回传。卡住 / 断掉回传 None。"""
+        t0 = time.time()
+        n0 = self.frames
+        while time.time() - t0 < timeout:
+            if not self.alive:
+                return None
+            with self.lock:
+                now = time.time()
+                moved = self.last_motion >= t_release - 0.05
+                still = now - max(self.last_motion, t0)
+                stalled = now - max(self.frame_t, t0) >= STALL_SEC
+            if stalled:
+                self.mark_stalled(f'{STALL_SEC:.0f} 秒没有新画面（串流卡住）')
+                return None
+            if self.frames > n0 and still >= quiet and (moved or now - t_release >= no_motion):
+                return self.latest()
+            time.sleep(0.02)
+        return self.latest()
+
     def wait_stable(self, quiet=0.3, timeout=8.0):
         """等画面停下来（呼叫之后，连续 quiet 秒没有明显变化）再回传最新画面。超过 timeout 就回传当下的画面。
         只算呼叫之后看到的静止：刚开始动的画面可能还没解码出来，不能用之前的静止来判断。
